@@ -1,0 +1,121 @@
+# PostgreSQL 18 physical streaming replication lab.
+# One primary, two asynchronous read replicas, two isolated Docker networks.
+#
+#   db_backend  -> replication traffic ONLY (primary <-> replicas WAL stream)
+#   app_net     -> client/application traffic ONLY (app -> primary/replicas)
+#
+# This mirrors production, where replication runs on a private backplane that
+# the application never touches, and clients reach the databases on a separate
+# network. Because the two paths are separate, you can sever ONE of them
+# (cut the backplane to a replica) and watch lag grow while the app can still
+# read that same replica's stale data over app_net.
+
+services:
+  pg-primary:
+    image: postgres:18
+    container_name: pg-primary
+    environment:
+      POSTGRES_USER: app
+      POSTGRES_PASSWORD: app
+      POSTGRES_DB: appdb
+      # Forces the data dir to a subfolder so init scripts behave predictably.
+      PGDATA: /var/lib/postgresql/data/pgdata
+    # Every replication-relevant knob is set HERE, in plain sight, via -c flags.
+    command:
+      - postgres
+      - -c
+      - listen_addresses=*
+      - -c
+      - wal_level=replica
+      - -c
+      - max_wal_senders=10
+      - -c
+      - max_replication_slots=10
+      - -c
+      - hot_standby=on
+      - -c
+      - wal_keep_size=512MB
+      - -c
+      - wal_log_hints=on
+      - -c
+      - synchronous_commit=on
+    volumes:
+      - pg_primary_data:/var/lib/postgresql/data
+      - ./primary-init:/docker-entrypoint-initdb.d:ro
+    ports:
+      - "5432:5432" # primary reachable from your host on localhost:5432
+    networks:
+      db_backend:
+        aliases:
+          - primary-repl # replicas connect to THIS name -> forces replication onto db_backend
+      app_net:
+        aliases:
+          - primary-app
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U app -d appdb"]
+      interval: 5s
+      timeout: 3s
+      retries: 20
+
+  pg-replica-1:
+    image: postgres:18
+    container_name: pg-replica-1
+    user: root # entrypoint needs root to fix data-dir ownership, then drops to postgres
+    environment:
+      PGDATA: /var/lib/postgresql/data/pgdata
+      PRIMARY_HOST: primary-repl
+      REPL_USER: replicator
+      REPL_PASSWORD: replpass
+      REPL_SLOT: replica1_slot
+    entrypoint: ["/replica/entrypoint.sh"]
+    volumes:
+      - pg_replica1_data:/var/lib/postgresql/data
+      - ./replica/entrypoint.sh:/replica/entrypoint.sh:ro
+    ports:
+      - "5433:5432" # replica 1 reachable on localhost:5433
+    networks:
+      db_backend: {}
+      app_net: {}
+    depends_on:
+      pg-primary:
+        condition: service_healthy
+
+  pg-replica-2:
+    image: postgres:18
+    container_name: pg-replica-2
+    user: root
+    environment:
+      PGDATA: /var/lib/postgresql/data/pgdata
+      PRIMARY_HOST: primary-repl
+      REPL_USER: replicator
+      REPL_PASSWORD: replpass
+      REPL_SLOT: replica2_slot
+    entrypoint: ["/replica/entrypoint.sh"]
+    volumes:
+      - pg_replica2_data:/var/lib/postgresql/data
+      - ./replica/entrypoint.sh:/replica/entrypoint.sh:ro
+    ports:
+      - "5434:5432" # replica 2 reachable on localhost:5434
+    networks:
+      db_backend: {}
+      app_net: {}
+    depends_on:
+      pg-primary:
+        condition: service_healthy
+
+networks:
+  db_backend:
+    driver: bridge
+    ipam:
+      config:
+        - subnet: 172.28.0.0/16
+  app_net:
+    driver: bridge
+    ipam:
+      config:
+        - subnet: 172.29.0.0/16
+
+volumes:
+  pg_primary_data:
+  pg_replica1_data:
+  pg_replica2_data:
